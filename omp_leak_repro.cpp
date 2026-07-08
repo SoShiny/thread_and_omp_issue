@@ -13,23 +13,56 @@
 //   OMP_NUM_THREADS=4 ./omp_leak_repro
 //
 // Output: one line per iteration reporting the observed team size, followed
-// by the final live-thread count read from /proc/self/task.
+// by the final live-thread count (from /proc/self/task on Linux, or the
+// Toolhelp thread snapshot on Windows).
 
 #include <omp.h>
 
 #include <cstdio>
 #include <cstdlib>
-#include <dirent.h>
 #include <thread>
+
+#ifdef _WIN32
+    #define WIN32_LEAN_AND_MEAN
+    #define NOMINMAX
+    #include <windows.h>
+    #include <tlhelp32.h>
+#else
+    #include <dirent.h>
+#endif
 
 static int countLiveThreads()
 {
+#ifdef _WIN32
+    const DWORD me = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    int n = 0;
+    if (Thread32First(snap, &te))
+    {
+        do
+        {
+            if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) +
+                                 sizeof(te.th32OwnerProcessID) &&
+                te.th32OwnerProcessID == me)
+            {
+                ++n;
+            }
+            te.dwSize = sizeof(te);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    return n;
+#else
     int n = 0;
     DIR * d = opendir("/proc/self/task");
     if (d == nullptr) return -1;
     while (readdir(d) != nullptr) ++n;
     closedir(d);
     return n - 2;  // subtract "." and ".."
+#endif
 }
 
 static int doWork()
@@ -60,7 +93,7 @@ int main()
     // cause secondary crashes and mask the leak we want to observe.
     const char * env = std::getenv("OMP_NUM_THREADS");
     const int expected = (env != nullptr && *env != '\0') ? std::atoi(env) : 0;
-    const int iters = 5;
+    const int iters = 10;
 
     std::printf("OMP_NUM_THREADS=%s  expected_team_size=%d  iters=%d\n",
                 env ? env : "(unset)", expected, iters);

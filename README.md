@@ -14,6 +14,12 @@ worker threads. The identical program run against the `libiomp5` from oneAPI
 - Linked runtime: `libiomp5.so`
 - Host: Linux x86_64, glibc NPTL
 
+Windows path (see [Reproduce on Windows](#reproduce-on-windows) below):
+
+- Compiler: `cl.exe` from the MSVC Build Tools 2022 with `/openmp:llvm`
+- Linked runtime: Intel `libiomp5md.dll` (import lib `libiomp5md.lib`)
+- Host: Windows x86_64
+
 ## Reproduce
 
 ```bash
@@ -94,5 +100,71 @@ only with `libiomp5 5.0.20260213`.
 | [omp_leak_repro.cpp](omp_leak_repro.cpp) | The reproducer (~60 LOC). |
 | [CMakeLists.txt](CMakeLists.txt) | Requires `icpx`; passes `-fiopenmp`. |
 | [run.sh](run.sh) | Builds once, runs against each bundled `libiomp5.so`. |
+| [run.ps1](run.ps1) | Windows: builds with MSVC `cl.exe` + `/openmp:llvm`, runs against each installed Intel `libiomp5md.dll`. |
 | `iomp_libs/oneAPI-2025.0.0/libiomp5.so` | Non-leaking baseline (`5.0.20240820`). |
 | `iomp_libs/oneAPI-2026.1/libiomp5.so`   | Regressed build (`5.0.20260213`). |
+
+## Reproduce on Windows
+
+`run.ps1` builds and runs the same reproducer on Windows against Intel
+`libiomp5md.dll`. It uses `cl.exe` from the MSVC Build Tools with
+`/openmp:llvm`, which emits LLVM-libomp-ABI `__kmpc_*` calls that Intel's
+`libiomp5md` also exports. The linker step suppresses auto-linking of
+`vcomp[d].lib` and `libomp140.x86_64.lib` and pulls in Intel's
+`libiomp5md.lib` instead; at runtime the loader picks up whichever
+`libiomp5md.dll` sits earliest on `PATH`.
+
+Prerequisites:
+
+- MSVC Build Tools 2022 with `vcvars64.bat`
+  (default: `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\...`).
+- Intel oneAPI compiler packages that ship `libiomp5md.dll`
+  (default assumes `C:\Program Files (x86)\Intel\oneAPI\compiler\2025.3`
+  and `...\compiler\2026.0`).
+- CMake on `PATH` (or the copy bundled with the VS Build Tools).
+
+Run from PowerShell:
+
+```powershell
+.\run.ps1
+```
+
+Override the discovered paths with:
+
+```powershell
+.\run.ps1 -Vcvars '...\vcvars64.bat' `
+          -IompDir2025 '...\oneAPI\compiler\2025.3' `
+          -IompDir2026 '...\oneAPI\compiler\2026.0' `
+          -NumThreads 4
+```
+
+Observed output (MSVC Build Tools 14.40, Windows x86_64):
+
+```
+===== oneAPI 2025.3 (expected: no leak) :: ...\compiler\2025.3\bin\libiomp5md.dll =====
+  FileVersion=20250910 ProductVersion=5.0
+OMP_NUM_THREADS=4  expected_team_size=4  iters=5
+  iter=0  omp_get_num_threads()=4
+  ...
+====> threads_after_5_iters=5
+
+===== oneAPI 2026.0 (check for leak) :: ...\compiler\2026.0\bin\libiomp5md.dll =====
+  FileVersion=20260213 ProductVersion=5.0
+OMP_NUM_THREADS=4  expected_team_size=4  iters=5
+  iter=0  omp_get_num_threads()=4
+  ...
+====> threads_after_5_iters=17
+```
+
+`threads_after_5_iters` is a `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)`
+count of threads owned by the current process, which includes the main
+thread (Linux's `/proc/self/task`-based count excludes the counting frame's
+"." / ".."). The values are therefore off by one from the Linux numbers but
+follow the same $1 + \text{iters} \cdot (T-1)$ growth pattern with the
+regressed runtime: $1 + 5 \cdot 3 = 16$ leaked workers, plus the main
+thread, giving `17`. The 2025.3 runtime retains a single idle team of
+`T = 4` workers, so `4 + 1 = 5`.
+
+The regression from `libiomp5 5.0.20260213` observed on Linux therefore
+reproduces identically on Windows against Intel's `libiomp5md.dll` from
+oneAPI 2026.0.
