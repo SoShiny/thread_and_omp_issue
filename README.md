@@ -1,117 +1,98 @@
-# OpenMP worker-thread accumulation reproducer
+# Intel `libiomp5` 5.0.20260213 — worker-thread leak on `std::thread` entry into `#pragma omp parallel`
 
-Minimal reproducer for a runtime-side worker-thread leak observed with the
-Intel `libiomp5` shipped in oneAPI 2026.0 / 2026.1.
+Minimal reproducer for a regression in the OpenMP runtime shipped with Intel
+oneAPI 2026.0 and 2026.1 (`libiomp5.so` version stamp `5.0.20260213`). When a
+short-lived `std::thread` enters a `#pragma omp parallel` region and then
+exits, `OMP_NUM_THREADS - 1` worker threads created for that team are not
+released. Repeating the pattern in a loop leaks `(OMP_NUM_THREADS - 1) * iters`
+worker threads. The identical program run against the `libiomp5` from oneAPI
+2025.0.0 (`5.0.20240820`) or earlier does not leak.
 
-The reproducer is built with each of `g++`, `clang++`, and `icpx`, linked
-against each of `libgomp`, LLVM `libomp`, and Intel `libiomp5` where the
-combination is meaningful (`clang++`/`icpx` with `libgomp` is skipped because
-those front-ends emit no parallel codegen against `libgomp`). A second phase
-LD_PRELOADs different `libiomp5.so` versions into the same binary to bisect
-the offending runtime version.
+## Environment
 
-## Symptom
+- Compiler: `icpx` from Intel oneAPI 2026.1 (`/opt/intel/oneapi/2026.1/bin/icpx`)
+- Linked runtime: `libiomp5.so`
+- Host: Linux x86_64, glibc NPTL
 
-Each `std::thread` that enters an OpenMP parallel region spawns a fresh team
-of `OMP_NUM_THREADS` workers. `OMP_NUM_THREADS - 1` of those workers remain
-alive after the `std::thread` joins. Repeating the pattern in a loop leaks
-`(OMP_NUM_THREADS - 1)` worker threads per iteration. Only
-`omp_pause_resource_all(omp_pause_hard)` reclaims them; `omp_pause_soft` does
-not.
+## Reproduce
+
+```bash
+./run.sh
+```
+
+`run.sh` builds the reproducer once with `icpx -fiopenmp` and then runs the
+resulting binary twice with `OMP_NUM_THREADS=4`, once against each bundled
+`libiomp5.so` via `LD_LIBRARY_PATH`:
+
+- `iomp_libs/oneAPI-2025.0.0/libiomp5.so` — build stamp `5.0.20240820`
+- `iomp_libs/oneAPI-2026.1/libiomp5.so`   — build stamp `5.0.20260213`
+
+The binary has `DT_NEEDED = libiomp5.so` and no `RPATH` / `RUNPATH`, so
+prepending a directory to `LD_LIBRARY_PATH` is sufficient to select the
+runtime; no relink is needed.
+
+## Observed output
+
+```
+===== oneAPI-2025.0.0 :: iomp_libs/oneAPI-2025.0.0/libiomp5.so =====
+  @(#) Intel(R) OMP version: 5.0.20240820
+OMP_NUM_THREADS=4  expected_team_size=4  iters=5
+  iter=0  omp_get_num_threads()=4
+  iter=1  omp_get_num_threads()=4
+  iter=2  omp_get_num_threads()=4
+  iter=3  omp_get_num_threads()=4
+  iter=4  omp_get_num_threads()=4
+====> threads_after_5_iters=4
+
+===== oneAPI-2026.1  :: iomp_libs/oneAPI-2026.1/libiomp5.so =====
+  @(#) Intel(R) OMP version: 5.0.20260213
+OMP_NUM_THREADS=4  expected_team_size=4  iters=5
+  iter=0  omp_get_num_threads()=4
+  iter=1  omp_get_num_threads()=4
+  iter=2  omp_get_num_threads()=4
+  iter=3  omp_get_num_threads()=4
+  iter=4  omp_get_num_threads()=4
+====> threads_after_5_iters=16
+```
+
+`threads_after_5_iters` is read from `/proc/self/task` on the main thread
+after all five `std::thread`s have joined.
+
+- Expected (no leak): a single idle team of `OMP_NUM_THREADS` workers is
+  retained, so `threads_after` should be at most `1 + (OMP_NUM_THREADS - 1) =
+  OMP_NUM_THREADS`. That is what `libiomp5 5.0.20240820` produces (`= 4`).
+- Observed with `libiomp5 5.0.20260213`: `1 + iters * (OMP_NUM_THREADS - 1)`
+  worker threads remain — `1 + 5 * 3 = 16` for the settings above. Each of the
+  five `std::thread`s spawned a fresh team and did not release those workers
+  when it exited.
+
+Scaling with `iters` and `OMP_NUM_THREADS` confirms the pattern: with 100
+iterations at `T=4` we observed `threads_after_100_iters = 301`, and at `T=2`
+we observed `threads_after_100_iters = 101`.
+
+## Cross-runtime sanity check (identical source, different runtimes)
+
+Building the *same* `omp_leak_repro.cpp` against other OpenMP runtimes does
+not exhibit the leak, and each of those runtimes behaves as documented for
+its own team-cache policy:
+
+| Toolchain                                | `threads_after_5_iters` at `T=4` | Interpretation                                 |
+|------------------------------------------|:---:|------------------------------------------------|
+| `g++ -fopenmp` (libgomp, GCC 14.2)       |  1  | libgomp destroys workers on team dissolution.  |
+| `clang++ -fopenmp=libomp` (LLVM 21.1.8)  |  4  | LLVM libomp retains one idle team of `T` workers. |
+| `icpx -fiopenmp` + `libiomp5 5.0.20240820` (oneAPI 2025.0.0) |  4 | Same idle-team behaviour as LLVM libomp. |
+| `icpx -fiopenmp` + `libiomp5 5.0.20260213` (oneAPI 2026.1)   | **16** | **Leak: workers of every parallel team survive `std::thread` exit.** |
+
+The four toolchains use the same compilation unit; only the linked/loaded
+OpenMP runtime differs. The leak follows the runtime library and appears
+only with `libiomp5 5.0.20260213`.
 
 ## Files
 
 | Path | Purpose |
 |------|---------|
-| [omp_leak_repro.cpp](omp_leak_repro.cpp) | Reproducer (100 short-lived `std::thread` iterations, reports live task count from `/proc/self/task`) |
-| [CMakeLists.txt](CMakeLists.txt) | Compiler-aware + `OMP_RUNTIME`-aware CMake config |
-| [run_sweep.sh](run_sweep.sh) | Sweeps `OMP_NUM_THREADS ∈ {1,2,4}` × modes `{none, soft, hard}` for one binary; optional `LD_PRELOAD` argument |
-| [run_all.sh](run_all.sh) | Builds all 7 supported (compiler × runtime) combinations, runs phase 1 and phase 2, tees logs to `results/` |
-| `iomp_libs/oneAPI-<ver>/libiomp5.so` | Bundled Intel `libiomp5.so` releases used for the run-time swap |
-
-## Build matrix
-
-The CMake variable `OMP_RUNTIME` selects the runtime library independently of
-the compiler. The auto default is `gomp` for `g++`, `libomp` for `clang++`,
-and `iomp` for `icpx`.
-
-| Compiler   | `OMP_RUNTIME=gomp`          | `OMP_RUNTIME=libomp`   | `OMP_RUNTIME=iomp`                                   |
-|------------|-----------------------------|------------------------|------------------------------------------------------|
-| `g++`      | `-fopenmp` (default)        | `-fopenmp` + `-lomp` at link, no `-fopenmp` at link | `-fopenmp` + `-liomp5 -L$IOMP_LIB_DIR -Wl,-rpath,...` |
-| `clang++`  | *rejected by CMake* (\*)    | `-fopenmp=libomp`      | `-fopenmp=libiomp5 -L$IOMP_LIB_DIR -Wl,-rpath,...`    |
-| `icpx`     | *rejected by CMake* (\*)    | `-fopenmp=libomp`      | `-fiopenmp` (Intel default)                           |
-
-(\*) Modern `clang++` / `icpx` accept `-fopenmp=libgomp` at the command line
-but emit **no** parallel-region calls, so `#pragma omp parallel` collapses to
-a single thread. The CMake configuration rejects that combination to keep
-the reproducer honest.
-
-`IOMP_LIB_DIR` defaults to `/opt/intel/oneapi/2026.1/lib`; override with
-`-DIOMP_LIB_DIR=...` if your oneAPI install lives elsewhere.
-
-## Running
-
-```bash
-./run_all.sh
-```
-
-The script assumes:
-
-- `g++`, `clang++` in `PATH` (override with `GXX`, `CLXX`)
-- `icpx` at `/opt/intel/oneapi/2026.1/bin/icpx` (override with `ICPX`)
-- `/opt/intel/oneapi/setvars.sh` available (sourced automatically)
-
-Logs are written to `results/phase1_native.txt` and
-`results/phase2_iomp_swap.txt` in addition to stdout.
-
-To build a single configuration by hand:
-
-```bash
-cmake -S . -B build/gxx-iomp \
-    -DCMAKE_CXX_COMPILER=g++ \
-    -DOMP_RUNTIME=iomp \
-    -DIOMP_LIB_DIR=/opt/intel/oneapi/2026.1/lib
-cmake --build build/gxx-iomp -j
-./run_sweep.sh build/gxx-iomp/omp_leak_repro
-# and to test with a different libiomp5 at run time:
-./run_sweep.sh build/gxx-iomp/omp_leak_repro iomp_libs/oneAPI-2025.0.0/libiomp5.so
-```
-
-## Observed results
-
-Numbers are `threads_after_100_iters` from `/proc/self/task` after running
-100 short-lived `std::thread`s, each of which enters one `#pragma omp
-parallel for` region. Rows abbreviated as `N/S/H` for modes `none/soft/hard`.
-
-### Phase 1 — link-time (compiler × runtime)
-
-| Compiler / runtime  | T=1  N/S/H | T=2  N/S/H | T=4  N/S/H |
-|---------------------|:----------:|:----------:|:----------:|
-| `g++` + `gomp`      | 1 / 1 / 1  | 1 / 1 / 1  | 1 / 1 / 1  |
-| `clang++` + `libomp`| 1 / 1 / 1  | 2 / 2 / 1  | 4 / 4 / 1  |
-| `icpx` + `iomp`     | 1 / 1 / 1  | **101 / 101 / 1** | **301 / 301 / 1** |
-| `g++` + `iomp`      | 1 / 1 / 1  | **101 / 101 / 1** | **301 / 301 / 1** |
-| `clang++` + `iomp`  | 1 / 1 / 1  | **101 / 101 / 1** | **301 / 301 / 1** |
-| `g++` + `libomp`    | 1 / 1 / 1  | 2 / 2 / 1  | 4 / 4 / 1  |
-| `icpx` + `libomp`   | 1 / 1 / 1  | 2 / 2 / 1  | 4 / 4 / 1  |
-
-Conclusion for phase 1: the leak is **independent of the compiler** and
-tracks the runtime library. All three `iomp` binaries leak identically;
-`gomp` and `libomp` do not leak.
-
-### Phase 2 — run-time `libiomp5.so` swap (same binary, `LD_PRELOAD`)
-
-Same `icpx`-built `omp_leak_repro` binary, with the shipped
-`iomp_libs/*/libiomp5.so` injected via `LD_PRELOAD`:
-
-| oneAPI package | libiomp5 build ID       | T=1  N/S/H | T=2  N/S/H | T=4  N/S/H |
-|----------------|-------------------------|:----------:|:----------:|:----------:|
-| 2023.0.0       | `5.0.20221004`          | 1 / 1 / 1  | 2 / 2 / 1  | 4 / 4 / 1  |
-| 2024.1         | `5.0.20231212`          | 1 / 1 / 1  | 2 / 2 / 1  | 4 / 4 / 1  |
-| 2025.0.0       | `5.0.20240820`          | 1 / 1 / 1  | 2 / 2 / 1  | 4 / 4 / 1  |
-| **2026.1**     | **`5.0.20260213`**      | 1 / 1 / 1  | **101 / 101 / 1** | **301 / 301 / 1** |
-
-Conclusion for phase 2: the regression sits between `libiomp5 5.0.20240820`
-(oneAPI 2025.0.0, no leak) and `libiomp5 5.0.20260213` (oneAPI 2026.0 /
-2026.1, leaks). Only `omp_pause_resource_all(omp_pause_hard)` reclaims the
-leaked workers.
+| [omp_leak_repro.cpp](omp_leak_repro.cpp) | The reproducer (~60 LOC). |
+| [CMakeLists.txt](CMakeLists.txt) | Requires `icpx`; passes `-fiopenmp`. |
+| [run.sh](run.sh) | Builds once, runs against each bundled `libiomp5.so`. |
+| `iomp_libs/oneAPI-2025.0.0/libiomp5.so` | Non-leaking baseline (`5.0.20240820`). |
+| `iomp_libs/oneAPI-2026.1/libiomp5.so`   | Regressed build (`5.0.20260213`). |

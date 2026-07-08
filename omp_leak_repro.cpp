@@ -1,46 +1,33 @@
-// Reproducer: worker-thread accumulation when a short-lived std::thread
-// enters an OpenMP parallel region.
+// Minimal reproducer: worker-thread leak in Intel libiomp5 5.0.20260213
+// (oneAPI 2026.0 / 2026.1).
 //
-// Behaviour observed with Intel libiomp5 5.0.20260213 (oneAPI 2026.0 / 2026.1):
-//   Each std::thread that hits an omp parallel region spawns a fresh team of
-//   OMP_NUM_THREADS workers, and OMP_NUM_THREADS - 1 of them remain alive
-//   after the std::thread joins. Repeatedly launching such threads leaks
-//   (OMP_NUM_THREADS - 1) worker threads per iteration.
+// Each std::thread that enters `#pragma omp parallel` spawns a fresh team of
+// OMP_NUM_THREADS workers. With libiomp5 5.0.20260213, OMP_NUM_THREADS - 1 of
+// those workers remain alive after the std::thread joins, so the process
+// accumulates (OMP_NUM_THREADS - 1) * iters extra worker threads.
 //
-// The build tag (compiler + OMP runtime selected at CMake time) is injected
-// through the BUILD_COMPILER / BUILD_OMP_RUNTIME macros.
+// The identical program run against libiomp5 5.0.20240820 (oneAPI 2025.0.0)
+// releases the workers on team dissolution and does not accumulate threads.
 //
 // Usage:
-//   ./omp_leak_repro [mode]
-//     mode = none | soft | hard
+//   OMP_NUM_THREADS=4 ./omp_leak_repro
+//
+// Output: one line per iteration reporting the observed team size, followed
+// by the final live-thread count read from /proc/self/task.
+
 #include <omp.h>
 
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
-#include <string>
 #include <thread>
-
-#ifndef BUILD_COMPILER
-#define BUILD_COMPILER "unknown"
-#endif
-#ifndef BUILD_OMP_RUNTIME
-#define BUILD_OMP_RUNTIME "unknown"
-#endif
 
 static int countLiveThreads()
 {
     int n = 0;
     DIR * d = opendir("/proc/self/task");
-    if (d == nullptr)
-    {
-        return -1;
-    }
-    while (readdir(d) != nullptr)
-    {
-        ++n;
-    }
+    if (d == nullptr) return -1;
+    while (readdir(d) != nullptr) ++n;
     closedir(d);
     return n - 2;  // subtract "." and ".."
 }
@@ -65,68 +52,28 @@ static int doWork()
     return numThreads;
 }
 
-int main(int argc, char ** argv)
+int main()
 {
-    std::string mode = (argc > 1) ? argv[1] : "none";
+    // NOTE: no OpenMP query on the main thread before the loop, and none on
+    // the std::thread outside doWork()'s parallel region. Touching the
+    // runtime from those contexts registers pthread-TSD destructors that
+    // cause secondary crashes and mask the leak we want to observe.
+    const char * env = std::getenv("OMP_NUM_THREADS");
+    const int expected = (env != nullptr && *env != '\0') ? std::atoi(env) : 0;
     const int iters = 5;
 
-    // Do not call any OpenMP query function on the main thread before the
-    // loop: doing so eagerly initializes libiomp5 global state and registers
-    // the main thread as an OMP root, which in combination with the std::thread
-    // that also becomes a root plus omp_pause_resource_all(omp_pause_hard)
-    // trips an internal assertion in libiomp5 (and a similar TSD-destructor
-    // SIGSEGV in Ubuntu libomp) on thread exit. The env-var value is what we
-    // need to compare against anyway.
-    const char * envStr = std::getenv("OMP_NUM_THREADS");
-    const int expectedTeamSize = (envStr != nullptr && *envStr != '\0')
-        ? std::atoi(envStr)
-        : 0;   // 0 means "unknown, don't warn"
-
-    std::printf(
-        "compiler=%s omp=%s  OMP_NUM_THREADS=%s  expected_team_size=%d  "
-        "mode=%s  iters=%d\n",
-        BUILD_COMPILER,
-        BUILD_OMP_RUNTIME,
-        (envStr != nullptr) ? envStr : "(unset)",
-        expectedTeamSize,
-        mode.c_str(),
-        iters);
+    std::printf("OMP_NUM_THREADS=%s  expected_team_size=%d  iters=%d\n",
+                env ? env : "(unset)", expected, iters);
 
     for (int i = 0; i < iters; ++i)
     {
-        std::thread t([&, i]() {
-            // NOTE: we deliberately do not call any OpenMP query function on
-            // this std::thread outside of doWork()'s parallel region. Touching
-            // the runtime from a raw std::thread (e.g. omp_get_max_threads())
-            // registers a pthread-TSD destructor for it; combined with
-            // omp_pause_resource_all(omp_pause_hard) below, that TSD destructor
-            // runs against a freed runtime on thread exit and crashes
-            // (SIGSEGV in Ubuntu libomp, internal assertion in libiomp5).
+        std::thread t([i]() {
             const int teamSize = doWork();
-
-            std::printf(
-                "  iter=%3d  omp_get_num_threads()=%d\n",
-                i,
-                teamSize);
-            std::fflush(stdout);
-
-#ifdef _OPENMP
-            if (mode == "soft")
-            {
-                omp_pause_resource_all(omp_pause_soft);
-            }
-            else if (mode == "hard")
-            {
-                omp_pause_resource_all(omp_pause_hard);
-            }
-#endif
+            std::printf("  iter=%d  omp_get_num_threads()=%d\n", i, teamSize);
         });
         t.join();
     }
 
-    std::printf(
-        "====> threads_after_%d_iters=%d\n",
-        iters,
-        countLiveThreads());
+    std::printf("====> threads_after_%d_iters=%d\n", iters, countLiveThreads());
     return 0;
 }
