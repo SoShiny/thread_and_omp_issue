@@ -84,7 +84,8 @@ done
         label="$1"; cxx="$2"; rt="$3"
         echo
         echo "===== $label  ($cxx + $rt) ====="
-        "$HERE/run_sweep.sh" "$BUILD_ROOT/$label/omp_leak_repro"
+        "$HERE/run_sweep.sh" "$BUILD_ROOT/$label/omp_leak_repro" || \
+            echo "  [sweep failed for $label: exit=$?]"
     done
 } | tee "$RESULTS_DIR/phase1_native.txt"
 
@@ -105,7 +106,8 @@ IOMP_BIN="$BUILD_ROOT/icpx-iomp/omp_leak_repro"
         VER_TAG=$(basename "$(dirname "$LIB")")
         echo
         echo "===== $VER_TAG :: $LIB ====="
-        "$HERE/run_sweep.sh" "$IOMP_BIN" "$LIB"
+        "$HERE/run_sweep.sh" "$IOMP_BIN" "$LIB" || \
+            echo "  [sweep failed for $VER_TAG: exit=$?]"
     done
 } | tee "$RESULTS_DIR/phase2_iomp_swap.txt"
 
