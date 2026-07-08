@@ -1,20 +1,12 @@
 #!/usr/bin/env bash
-# Build and run the reproducer with GCC (13.3 from /home/aurich/gcc-13.3.0
-# if present, otherwise the system g++) and libgomp.
+# Build and run the reproducer with g++ and libgomp.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$HERE/build-gcc"
 
-GCC_CXX="${GCC_CXX:-}"
-if [[ -z "$GCC_CXX" ]]; then
-    if [[ -x /home/aurich/gcc-13.3.0/bin/g++ ]]; then
-        GCC_CXX=/home/aurich/gcc-13.3.0/bin/g++
-    else
-        GCC_CXX=g++
-    fi
-fi
-if ! command -v "$GCC_CXX" >/dev/null && [[ ! -x "$GCC_CXX" ]]; then
+GCC_CXX="${GCC_CXX:-g++}"
+if ! command -v "$GCC_CXX" >/dev/null; then
     echo "g++ not found (set GCC_CXX to override)" >&2
     exit 1
 fi
@@ -32,5 +24,5 @@ cmake -S "$HERE" -B "$BUILD_DIR" \
 cmake --build "$BUILD_DIR" -j
 
 echo
-echo "===== GCC ($GCC_CXX) + libgomp ====="
+echo "===== G++ ($GCC_CXX) + libgomp ====="
 "$HERE/run_sweep.sh" "$BUILD_DIR/omp_leak_repro"

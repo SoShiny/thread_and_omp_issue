@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and run the reproducer with the system clang++ and LLVM libomp
+# Build and run the reproducer with clang++ and LLVM libomp
 # (Ubuntu's libomp-dev package).
 set -euo pipefail
 
