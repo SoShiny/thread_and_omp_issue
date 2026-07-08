@@ -7,16 +7,12 @@
 //   after the std::thread joins. Repeatedly launching such threads leaks
 //   (OMP_NUM_THREADS - 1) worker threads per iteration.
 //
-// Baseline with libiomp5 5.0.20221004 (oneAPI 2022 stack), LLVM libomp, and
-// GCC libgomp: at most a single pool of OMP_NUM_THREADS workers is retained
-// and reused across successive std::threads.
+// The build tag (compiler + OMP runtime selected at CMake time) is injected
+// through the BUILD_COMPILER / BUILD_OMP_RUNTIME macros.
 //
 // Usage:
 //   ./omp_leak_repro [mode]
-//   mode = none | soft | hard
-//     none : no mitigation
-//     soft : omp_pause_resource_all(omp_pause_soft) at end of each thread
-//     hard : omp_pause_resource_all(omp_pause_hard) at end of each thread
+//     mode = none | soft | hard
 #include <omp.h>
 
 #include <cstdio>
@@ -24,6 +20,13 @@
 #include <dirent.h>
 #include <string>
 #include <thread>
+
+#ifndef BUILD_COMPILER
+#define BUILD_COMPILER "unknown"
+#endif
+#ifndef BUILD_OMP_RUNTIME
+#define BUILD_OMP_RUNTIME "unknown"
+#endif
 
 static int countLiveThreads()
 {
@@ -75,18 +78,11 @@ int main(int argc, char ** argv)
         t.join();
     }
 
-    const char * runtime = "unknown";
-#if defined(__INTEL_LLVM_COMPILER)
-    runtime = "libiomp5 (built with icpx)";
-#elif defined(__clang__)
-    runtime = "libomp/libiomp5 (built with clang)";
-#elif defined(__GNUC__)
-    runtime = "libgomp (built with gcc)";
-#endif
-
     std::printf(
-        "%-40s  OMP_NUM_THREADS=%-2d  mode=%-4s  threads_after_%d_iters=%d\n",
-        runtime,
+        "compiler=%-10s omp=%-6s  OMP_NUM_THREADS=%-2d  mode=%-4s  "
+        "threads_after_%d_iters=%d\n",
+        BUILD_COMPILER,
+        BUILD_OMP_RUNTIME,
         omp_get_max_threads(),
         mode.c_str(),
         iters,
